@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import tomllib
 from pathlib import Path
 
@@ -85,10 +86,10 @@ class Settings(BaseSettings):
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
 
     @classmethod
-    def load(cls, config_toml_path: str | Path = "config.toml") -> "Settings":
+    def load(cls, config_toml_path: str | Path = "config.toml") -> Settings:
         path = Path(config_toml_path)
-        toml_data: dict = {}
+        toml_data: dict[str, object] = {}
         if path.exists():
             with path.open("rb") as f:
                 toml_data = tomllib.load(f)
-        return cls(**toml_data)
+        return cls.model_validate(toml_data)
