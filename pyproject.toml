@@ -63,6 +63,7 @@ plugins = ["pydantic.mypy"]
 module = [
     "spotipy",
     "spotipy.*",
+    "mediapipe",
     "mediapipe.*",
     "cv2",
     "cv2.*",
@@ -71,6 +72,14 @@ module = [
     "webrtc_audio_processing",
     "pyqtgraph",
     "pyqtgraph.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "huggingface_hub",
+    "huggingface_hub.*",
+    "transformers",
+    "transformers.*",
+    "torch",
+    "torch.*",
 ]
 ignore_missing_imports = true
 
