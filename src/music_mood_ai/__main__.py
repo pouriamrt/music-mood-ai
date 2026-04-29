@@ -112,13 +112,17 @@ def main(argv: list[str] | None = None) -> int:
 
     launcher.start()
 
-    # UI is wired in Task 21; until then, supervise from the main thread until SIGINT.
-    try:
-        while not launcher.stop_flag.is_set():
-            launcher.supervise_step()
-    except KeyboardInterrupt:
-        launcher.shutdown()
-    return 0
+    from PySide6.QtWidgets import QApplication
+
+    from music_mood_ai.ui.main_window import MainWindow
+    from music_mood_ai.ui.theme import apply_dark_theme
+
+    app = QApplication(sys.argv)
+    apply_dark_theme(app)
+    win = MainWindow(launcher, settings, frame_ring_name=FRAME_RING_NAME)
+    win.attach_db(db, session_id)
+    win.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
