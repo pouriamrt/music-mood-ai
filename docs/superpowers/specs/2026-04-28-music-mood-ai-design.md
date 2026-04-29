@@ -16,7 +16,7 @@ The primary design driver is that this be **portfolio-presentable** and demonstr
 
 ### Goals
 
-1. Real-time, low-latency emotion estimation from face (≥ 30 fps) and voice (utterance-level, < 2 s end-to-end).
+1. Real-time, low-latency emotion estimation: face at ≥ 30 fps with ≤ 30 ms per-frame latency; voice at utterance level with ≤ 0.5 s inference latency *after* a 1.5–3 s speech segment ends.
 2. A **continuous mood representation** (Russell circumplex) that maps directly onto Spotify audio features.
 3. **Auto-DJ** behavior with strong guardrails: hysteresis, cold-start delay, user lock, user skip, pause-detection.
 4. **Explainability**: every track switch is accompanied by a human-readable reason.
@@ -59,7 +59,13 @@ flowchart TD
 
 ### 3.2 IPC
 
-- **Control / decision messages**: `multiprocessing.Queue` per logical channel (`emotion_estimates_q`, `fused_mood_q`, `decision_q`, `ui_q`, `heartbeat_q`).
+- **Control / decision messages**: one `multiprocessing.Queue` per logical channel:
+  - `emotion_estimates_q` — face + voice workers → fusion
+  - `fused_mood_q` — fusion → UI (smoothed `FusedMood` for the v/a plane)
+  - `decision_q` — fusion → spotify_controller (`TrackDecision`)
+  - `now_playing_q` — spotify_controller → UI (current track + playback state)
+  - `control_q` — UI → policy (user events: lock toggle, skip, pause-detection)
+  - `heartbeat_q` — every child → launcher
 - **Video frames**: `multiprocessing.shared_memory` ring buffer to avoid copy overhead at 30 fps.
 - **Sentinels**: every queue accepts a `ShutdownSentinel = "__SHUTDOWN__"` poisoned-pill on cooperative shutdown.
 
@@ -242,16 +248,29 @@ Confidence-weighted late fusion with recency decay for voice (which is bursty by
 def fuse(face_est: VAEstimate | None,
          voice_est: VAEstimate | None,
          now: float) -> FusedMood | None:
-    w_face  = face_est.confidence if face_est and (now - face_est.ts_emit) < 1.0 else 0.0
-    w_voice = (voice_est.confidence * math.exp(-(now - voice_est.ts_emit) / TAU_VOICE)
-               if voice_est else 0.0)
-    if w_face + w_voice == 0:
+    w_face = (face_est.confidence
+              if face_est is not None and (now - face_est.ts_emit) < FACE_FRESHNESS_S
+              else 0.0)
+    w_voice = (voice_est.confidence * math.exp(-(now - voice_est.ts_emit) / TAU_VOICE_S)
+               if voice_est is not None
+               else 0.0)
+    if w_face + w_voice == 0.0:
         return None  # caller treats as "no signal"
-    w_face, w_voice = normalize_pair(w_face, w_voice)
-    v = w_face * face_est.valence  + w_voice * voice_est.valence
-    a = w_face * face_est.arousal  + w_voice * voice_est.arousal
+
+    total = w_face + w_voice
+    w_face, w_voice = w_face / total, w_voice / total
+
+    v = a = 0.0
+    if w_face > 0.0:
+        v += w_face * face_est.valence
+        a += w_face * face_est.arousal
+    if w_voice > 0.0:
+        v += w_voice * voice_est.valence
+        a += w_voice * voice_est.arousal
+
     return FusedMood(
-        valence=v, arousal=a,
+        valence=v,
+        arousal=a,
         confidence=max(w_face, w_voice),
         contributors={"face": w_face, "voice": w_voice},
         smoothed_window_s=0.0,
@@ -268,11 +287,17 @@ Three-state FSM:
 ```mermaid
 stateDiagram-v2
     [*] --> COLD_START
-    COLD_START --> STABLE: 15 s elapsed AND first track playing
-    STABLE --> LOCKED: user clicks lock
-    LOCKED --> STABLE: user clicks lock again
-    STABLE --> STABLE: sustained shift detected → emit TrackDecision
+    COLD_START --> STABLE: 15 s elapsed → emit TrackDecision(reason=cold_start)
+    STABLE --> LOCKED: user clicks lock (control_q)
+    LOCKED --> STABLE: user clicks lock again (control_q)
+    STABLE --> STABLE: sustained shift detected → emit TrackDecision(reason=sustained_shift)
+    LOCKED --> STABLE: locked track finished → emit TrackDecision(reason=track_finished) [auto-release]
 ```
+
+**Behavior:**
+- `COLD_START` collects mood samples for 15 s, then emits exactly one `TrackDecision(reason="cold_start")` to start music. No track switches happen during this window.
+- `STABLE` is the steady state where hysteresis-gated track switches occur.
+- `LOCKED` suppresses *automatic* track switches (the user's manual skip still works); when the locked track finishes, the FSM auto-releases lock and picks the next track based on current mood.
 
 **Track-switch trigger** (only in `STABLE`):
 
@@ -322,14 +347,14 @@ Single-window PySide6 app, dark theme, three-pane layout. Render plan:
 
 | Widget | Reads from | Update rate |
 |---|---|---|
-| `WebcamView` | shared video frames + bbox overlay | 30 fps |
-| `VAPlane` (pyqtgraph) | smoothed `FusedMood` stream | 10 fps |
-| `NowPlaying` | `spotify_controller` polled state | 1 Hz |
-| `WhyPanel` | latest `TrackDecision.why` | event-driven |
-| `Controls` | emits user events to policy via `ui_q` | event-driven |
-| `MicLevel` | `voice_worker` RMS + VAD flag | 20 Hz |
+| `WebcamView` | shared video frames + bbox overlay (read directly from face_worker via `shared_memory`) | 30 fps |
+| `VAPlane` (pyqtgraph) | `fused_mood_q` | 10 fps |
+| `NowPlaying` | `now_playing_q` | event-driven (push when state changes) |
+| `WhyPanel` | latest `TrackDecision.why` (carried on `now_playing_q` payload) | event-driven |
+| `Controls` | emits `ControlEvent(kind, ts)` to policy via `control_q` | event-driven |
+| `MicLevel` | dedicated `mic_meter_q` from `voice_worker` (RMS + VAD flag) | 20 Hz |
 
-UI runs entirely on the Qt main thread. A single `QTimer` (50 ms) drains the inbound `ui_q`, dispatches messages to widgets via Qt signals. `pyqtgraph.ImageItem` writes directly to a GPU texture — webcam preview at 30 fps with no frame copies.
+UI runs entirely on the Qt main thread. A single `QTimer` (50 ms) drains all inbound queues (`fused_mood_q`, `now_playing_q`, `mic_meter_q`) and dispatches messages to widgets via Qt signals. `pyqtgraph.ImageItem` writes directly to a GPU texture — webcam preview at 30 fps with no frame copies.
 
 **First-run flow:**
 1. Splash screen while model weights download (progress bar).
