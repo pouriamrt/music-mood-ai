@@ -1,0 +1,49 @@
+[paths]
+weights_cache = "~/.cache/music-mood-ai"
+log_dir = "~/.cache/music-mood-ai/logs"
+
+[face]
+camera_index = 0
+target_fps = 30
+frame_width = 1280
+frame_height = 720
+no_face_grace_s = 1.0
+
+[voice]
+sample_rate = 16000
+block_ms = 20
+vad_threshold = 0.5
+buffer_min_s = 1.5
+buffer_max_s = 3.0
+aec_enabled = true
+
+[fusion]
+face_freshness_s = 1.0
+tau_voice_s = 4.0
+ema_window_s = 5.0
+
+[policy]
+cold_start_s = 15.0
+magnitude_threshold = 0.30
+stability_threshold = 0.15
+min_inter_switch_s = 60.0
+
+[recommender]
+seed_artists_n = 2
+seed_tracks_n = 1
+candidates_n = 20
+top_pick_n = 5
+exclude_recent_h = 2.0
+
+[ipc]
+heartbeat_interval_s = 1.0
+heartbeat_timeout_s = 5.0
+respawn_max_backoff_s = 30.0
+
+[ui]
+theme = "dark"
+va_plane_fps = 10
+mic_meter_fps = 20
+
+[persistence]
+mood_sample_retention_days = 30
