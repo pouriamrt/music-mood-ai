@@ -137,9 +137,8 @@ class MainWindow(QMainWindow):
     def _open_privacy(self) -> None:
         if self._db is None:
             return
-        # Lazy import: privacy_dialog is implemented in Task 22 and is
-        # mypy-suppressed here because it imports Qt dialog classes.
-        from music_mood_ai.ui.privacy_dialog import PrivacyDialog  # type: ignore[import-untyped]
+        # Lazy import to keep this file independent of the privacy dialog at startup.
+        from music_mood_ai.ui.privacy_dialog import PrivacyDialog
 
         PrivacyDialog(self._db, self._sid, self).exec()
 

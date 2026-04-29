@@ -33,6 +33,25 @@ def _data_dir() -> Path:
 def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
 
+    # Permission probes + first-run model download (UI splash) before workers spin up.
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    qa = QApplication.instance()
+    if not isinstance(qa, QApplication):
+        qa = QApplication(sys.argv)
+
+    from music_mood_ai.ui.first_run import FirstRunSplash, probe_permissions
+
+    cam_ok, mic_ok, err = probe_permissions()
+    if not (cam_ok and mic_ok):
+        QMessageBox.critical(None, "Setup error", err)
+        return 1
+
+    weights_cache = Path(settings.paths.weights_cache).expanduser()
+    if not weights_cache.exists() or not any(weights_cache.iterdir()):
+        splash = FirstRunSplash(weights_cache)
+        splash.exec()
+
     db_path = _data_dir() / "data.db"
     db = Database(path=db_path)
     session_id = db.start_session(app_version="0.1.0", machine=platform.node())
@@ -112,17 +131,14 @@ def main(argv: list[str] | None = None) -> int:
 
     launcher.start()
 
-    from PySide6.QtWidgets import QApplication
-
     from music_mood_ai.ui.main_window import MainWindow
     from music_mood_ai.ui.theme import apply_dark_theme
 
-    app = QApplication(sys.argv)
-    apply_dark_theme(app)
+    apply_dark_theme(qa)
     win = MainWindow(launcher, settings, frame_ring_name=FRAME_RING_NAME)
     win.attach_db(db, session_id)
     win.show()
-    return app.exec()
+    return qa.exec()
 
 
 if __name__ == "__main__":

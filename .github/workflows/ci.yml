@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - name: Install Python and deps
+        run: |
+          uv python install 3.13
+          uv sync
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Typecheck
+        run: uv run mypy src
+      - name: Test (no model weights, no hardware)
+        run: uv run pytest -m "not slow and not needs_hw" --cov --cov-fail-under=80
