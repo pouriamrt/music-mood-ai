@@ -59,6 +59,21 @@ python_version = "3.13"
 strict = true
 plugins = ["pydantic.mypy"]
 
+[[tool.mypy.overrides]]
+module = [
+    "spotipy",
+    "spotipy.*",
+    "mediapipe.*",
+    "cv2",
+    "cv2.*",
+    "sounddevice",
+    "soundcard",
+    "webrtc_audio_processing",
+    "pyqtgraph",
+    "pyqtgraph.*",
+]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --strict-config"
