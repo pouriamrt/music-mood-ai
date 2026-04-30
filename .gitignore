@@ -41,6 +41,7 @@ logs/
 
 # Brainstorming visual companion (keep its server state out of git)
 .superpowers/
+.claude/
 
 # Model weight cache (huggingface)
 .cache/
