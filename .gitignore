@@ -45,3 +45,6 @@ logs/
 
 # Model weight cache (huggingface)
 .cache/
+
+# Internal design docs / planning artifacts (kept locally, not pushed)
+docs/

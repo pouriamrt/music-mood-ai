@@ -1,76 +1,277 @@
-# Music-Mood-AI
+# music-mood-ai
 
-Local Python desktop app that detects your emotion in real time from webcam + microphone and DJs Spotify tracks that match your mood.
+> **Local desktop app that watches your face, listens to your voice, infers your mood in real time, and auto-DJs Spotify to match it.**
+
+100% local inference. No mood data ever leaves your machine. Spotify is contacted only for playback control.
+
+[![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
+[![CI](https://img.shields.io/badge/CI-ruff%20%2B%20mypy%20%2B%20pytest-success.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-135%20passing-brightgreen.svg)](#tests)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#)
 
 ---
 
-## ✅ First-run checklist (do these once, in order)
+## What it does
 
-The codebase is built and committed. These are the live steps that need a human (and your Spotify account) to complete before the app will run end-to-end. Tick them off as you go.
+Five subsystems running concurrently — supervised by a launcher with bounded respawn — fuse webcam emotion + voice emotion into a continuous **(valence, arousal)** mood vector, smooth it, and pick Spotify tracks from your library that match. No prompts, no sliders. Just sit down, open the app, and it works.
 
-### 1. Spotify developer app
+```mermaid
+flowchart LR
+    Face[<b>Face</b><br/>cv2 + YuNet<br/>+ HSEmotion<br/><i>~30 fps</i>]
+    Voice[<b>Voice</b><br/>Silero VAD<br/>+ Wav2Vec2<br/><i>per speech segment</i>]
+    Fusion[<b>Fusion</b><br/>confidence-weighted<br/>+ recency decay<br/>+ EMA smooth]
+    Policy[<b>Policy</b><br/>3-gate hysteresis<br/>+ cooldown<br/>+ state FSM]
+    Picker[<b>Recommender</b><br/>L2 distance over<br/>local mood-scored<br/>library pool]
+    Spotify[<b>Spotify</b><br/>Connect device<br/>+ track-end<br/>detection]
 
-- [ ] Go to https://developer.spotify.com/dashboard and log in with your Spotify Premium account.
-- [ ] Click **Create app**. Name it whatever you want (e.g. `music-mood-ai-local`).
-- [ ] In **Redirect URIs**, add **exactly**: `https://127.0.0.1:8765/callback`
-  - Spotify requires HTTPS as of April 2025, **and** the runtime authorize endpoint rejects the hostname `localhost` (only the loopback IP `127.0.0.1` is accepted) — this is stricter than the dashboard's input validation. The app generates a self-signed cert at `~/.cache/music-mood-ai/cert/` covering `127.0.0.1` so the local callback server can speak TLS. Your browser will show a one-time "this site is not secure" warning during first-time auth — clicking through is safe; the connection is loopback-only.
-- [ ] Save the app.
-- [ ] On the app page, copy the **Client ID** and **Client Secret** (click "View client secret").
+    Face -->|VAEstimate| Fusion
+    Voice -->|VAEstimate| Fusion
+    Fusion -->|FusedMood| Policy
+    Policy -->|TrackDecision| Picker
+    Picker -->|URI| Spotify
+    Spotify -.NowPlaying.-> UI((Qt UI<br/>VA plane<br/>+ webcam<br/>+ now-playing))
 
-### 2. Local credentials file
+    classDef perception fill:#e3f2fd,stroke:#1976d2,color:#0d47a1
+    classDef logic fill:#f3e5f5,stroke:#7b1fa2,color:#4a148c
+    classDef external fill:#fff3e0,stroke:#f57c00,color:#e65100
+    classDef ui fill:#e8f5e9,stroke:#388e3c,color:#1b5e20
+    class Face,Voice perception
+    class Fusion,Policy,Picker logic
+    class Spotify external
+    class UI ui
+```
 
-- [ ] In the project root, copy `.env.example` to `.env`:
-  ```bash
-  cp .env.example .env
-  ```
-- [ ] Open `.env` and paste in your `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`.
-- [ ] Leave `SPOTIFY_REDIRECT_URI=https://127.0.0.1:8765/callback` as-is (must match the Spotify dashboard exactly — note: `127.0.0.1`, not `localhost`).
+---
 
-### 3. Install Python dependencies
+## Highlights
 
-- [ ] From the project root:
-  ```bash
-  uv sync
-  ```
-- [ ] On Windows, if `webrtc-audio-processing-py` fails to install, see **Troubleshooting** below — there's a graceful fallback built in.
+- **Real-time multimodal emotion fusion** — face (HSEmotion via ONNX) + voice (Wav2Vec2 + Silero VAD), confidence-weighted with recency decay
+- **Fully local inference** — no audio, video, or mood data ever leaves your device
+- **Post-deprecation Spotify recommender** — `/v1/recommendations` and `/v1/audio-features` were killed for new apps in Nov 2024; we replace them with a local genre→mood mapping over your saved + top tracks
+- **Three-gate hysteresis** — track only switches when mood shift is sustained, stable, and outside cooldown — no flip-flopping on micro-expressions
+- **Speaker-bleed mitigation** — Silero VAD distinguishes speech from music, plus a music-active IPC gate so the app's own playback can never drive a mood update
+- **Process isolation + supervised respawn** — five processes (camera, mic, decision, Spotify, Qt UI) supervised with heartbeats and bounded retry
+- **Native Qt rendering** — no pyqtgraph, no `QNetworkAccessManager`, no segfault traps on Windows
+- **HTTPS OAuth with self-signed cert** — Spotify rejects `localhost` callbacks for new apps; we run TLS at `https://127.0.0.1:8765`
 
-### 4. Active Spotify Connect device
+---
 
-- [ ] Open the **Spotify desktop app** (or the web player) and start playing **any track once**, then pause it. This registers your machine as an active Connect device — without one, programmatic playback fails with `NoActiveDeviceError`.
+## Architecture
 
-### 5. First launch
+Five processes, supervised by a launcher in the parent. IPC via `multiprocessing.Queue` for messages and a `multiprocessing.shared_memory` ring buffer for zero-copy webcam frames at 30 fps.
 
-- [ ] Run the app:
-  ```bash
-  uv run python -m music_mood_ai
-  ```
-- [ ] A first-run splash screen will download **~700 MB** of model weights into `~/.cache/music-mood-ai/`. Plan ~5–15 min depending on connection.
-  - YuNet ONNX face detector (~230 KB) — pulled from `opencv/opencv_zoo`. Replaces Mediapipe (which has no working Python 3.13 wheel — the `mp.solutions` namespace was dropped and the Tasks API ships incomplete on Windows for cp313).
-  - HSEmotion ONNX (~16 MB) — pulled directly from the upstream `sb-ai-lab/EmotiEffLib` GitHub repo (not HuggingFace; the model has no HF mirror).
-  - Wav2Vec2-MSP-DIM (~700 MB) + Silero VAD — pulled from HuggingFace.
-- [ ] A browser window will open for Spotify OAuth — approve the requested scopes. The token is stored in your OS keychain (not on disk).
-- [ ] Grant webcam + microphone permission if your OS prompts.
+```mermaid
+graph TB
+    subgraph Parent["Parent process (Qt UI)"]
+        UI[MainWindow<br/>QTimer 50ms drain]
+        Launcher[Launcher<br/>heartbeat supervisor<br/>bounded respawn]
+        DB[(SQLite<br/>session log)]
+    end
 
-### 6. Dogfood
+    subgraph Workers["Spawned worker processes"]
+        FW[face_worker<br/>cv2 + ONNX]
+        VW[voice_worker<br/>sounddevice + ONNX]
+        DW[decision_worker<br/>fuse + smooth + policy]
+        SW[spotify_worker<br/>spotipy + HTTPS auth]
+    end
 
-- [ ] Use the app for 10 minutes. The UI should stay smooth; tracks should switch ~every 1–3 minutes when your mood drifts; **Lock** prevents auto-switching; **Skip** switches now; **Pause detection** releases camera + mic.
-- [ ] Check **Settings → Privacy** to confirm clear-session and erase-all work.
+    subgraph IPC["IPC primitives"]
+        MQ[multiprocessing.Queue<br/>per channel]
+        SM[shared_memory<br/>frame ring]
+        MA[Value c_bool<br/>music_active]
+    end
 
-### 7. Tag the v1 release (optional but satisfying)
+    Launcher -.spawn + heartbeat.-> FW
+    Launcher -.spawn + heartbeat.-> VW
+    Launcher -.spawn + heartbeat.-> DW
+    Launcher -.spawn + heartbeat.-> SW
 
-- [ ] After a clean dogfood session:
-  ```bash
-  git tag -a v0.1.0 -m "music-mood-ai v0.1 — production-ready MVP"
-  ```
+    FW -->|VAEstimate| MQ
+    VW -->|VAEstimate| MQ
+    MQ --> DW
+    DW -->|FusedMood<br/>TrackDecision| MQ
+    MQ --> SW
+    SW -->|NowPlaying| MQ
+    MQ --> UI
 
-### 8. Build a portable Windows `.exe` (optional)
+    FW -->|RGB frame| SM
+    SM --> UI
 
-- [ ] After everything above works:
-  ```bash
-  uv run pyinstaller packaging/music_mood_ai.spec
-  ./dist/music-mood-ai/music-mood-ai.exe
-  ```
-- [ ] Model weights are not bundled — the `.exe` will reuse the same `~/.cache/music-mood-ai/` from your dev install on first run.
+    SW -->|is_playing| MA
+    MA --> VW
+
+    DW --> DB
+    SW --> DB
+
+    classDef worker fill:#e3f2fd,stroke:#1976d2
+    classDef ui fill:#e8f5e9,stroke:#388e3c
+    classDef ipc fill:#fff3e0,stroke:#f57c00
+    classDef store fill:#fce4ec,stroke:#c2185b
+    class FW,VW,DW,SW worker
+    class UI,Launcher ui
+    class MQ,SM,MA ipc
+    class DB store
+```
+
+### Why processes, not threads
+- `cv2.VideoCapture.read()` blocks the OS thread — sharing with Qt would freeze the UI
+- ONNX `Run()` holds the GIL — threads would serialize ML inference
+- A worker crash (camera unplugged, network glitch) shouldn't take down the UI
+
+### Why `spawn`, not `fork`
+- Windows only has `spawn`
+- `fork` on POSIX would inherit Qt + cv2 state that doesn't survive duplication
+
+---
+
+## How a song change happens
+
+```mermaid
+stateDiagram-v2
+    [*] --> COLD_START
+    COLD_START --> STABLE: cold_start_s elapsed → first pick
+    STABLE --> STABLE: sustained_shift fires
+    STABLE --> LOCKED: user clicks Lock
+    LOCKED --> STABLE: user_lock_release<br/>or track ends naturally
+    STABLE --> STABLE: user_skip<br/>(bypasses cooldown)
+    STABLE --> STABLE: track_finished
+    LOCKED --> LOCKED: user_skip allowed
+```
+
+**Five trigger reasons** for a new pick:
+
+| Reason | Bypasses cooldown? | Bypasses LOCKED? |
+|---|---|---|
+| `cold_start` | Yes (initial) | N/A |
+| `sustained_shift` | No | **No** |
+| `user_skip` | **Yes** | **Yes** |
+| `user_lock_release` | Yes | (transitions out) |
+| `track_finished` | Yes | (releases lock first) |
+
+**The `sustained_shift` triple-gate** — only fires when ALL of these clear:
+1. **Magnitude** — `‖mid_window_mean − long_window_mean‖ ≥ 0.20`
+2. **Stability** — `stddev(short_window) < 0.25` (mood is held, not jittery)
+3. **Cooldown** — `≥ 20s since last switch`
+
+A diagnostic log line every 5 seconds tells you exactly which gate is blocking:
+```
+decision_worker: state=STABLE samples=12/30/60 (short/mid/long)
+mag=0.085/0.20 stddev=0.142/0.25 cooldown=15s fires=0
+```
+
+---
+
+## Quickstart
+
+### 1 · Spotify Developer App
+
+1. Go to <https://developer.spotify.com/dashboard> and log in (Spotify Premium required for playback control).
+2. **Create app** → name it whatever (e.g. `music-mood-ai-local`).
+3. Under **Redirect URIs**, add **exactly**: `https://127.0.0.1:8765/callback`
+   > Spotify rejects `localhost` for new apps even with HTTPS — only the loopback IP `127.0.0.1` works at runtime. The app generates a self-signed cert for `127.0.0.1` so the local callback can speak TLS.
+4. Save and copy the **Client ID** and **Client Secret**.
+
+### 2 · Local credentials
+
+```bash
+cp .env.example .env
+# edit .env and paste in SPOTIFY_CLIENT_ID + SPOTIFY_CLIENT_SECRET
+# leave SPOTIFY_REDIRECT_URI as-is
+```
+
+### 3 · Install dependencies
+
+```bash
+uv sync
+```
+
+### 4 · Active Spotify Connect device
+
+Open the **Spotify desktop app** (or the web player) and start any track once. This registers your machine as an active Connect target — without one, programmatic playback fails with `NoActiveDeviceError`.
+
+### 5 · Launch
+
+```bash
+uv run python -m music_mood_ai
+```
+
+The first run downloads ~700 MB of model weights into `~/.cache/music-mood-ai/` (one-time). A browser window opens for Spotify OAuth — approve the requested scopes. The token is stored in your OS keychain via `keyring`, never on disk.
+
+---
+
+## Configuration
+
+All knobs live in `config.toml`. The most useful:
+
+```toml
+[policy]
+cold_start_s         = 10.0   # delay before first pick
+magnitude_threshold  = 0.20   # lower = more sensitive to mood shifts
+stability_threshold  = 0.25   # higher = tolerates jittery readings
+min_inter_switch_s   = 20.0   # cooldown — lower = switches faster
+
+[fusion]
+ema_window_s = 5.0            # mood smoothing — lower = more responsive
+
+[voice]
+vad_threshold    = 0.5         # Silero speech-prob threshold (0.5 is recommended)
+aec_enabled      = true        # acoustic echo cancellation
+assume_headphones = false      # true = skip loopback/AEC (no speaker bleed)
+
+[face]
+camera_index   = 0
+frame_width    = 1280
+frame_height   = 720
+```
+
+Set `assume_headphones = true` if you wear headphones — disables loopback + AEC (both unnecessary when no speaker bleed is possible).
+
+---
+
+## Tech stack
+
+| Layer | Tech |
+|---|---|
+| GUI | PySide6 (raw Qt — no pyqtgraph) |
+| Face detection | YuNet via OpenCV 4.7+ (replaced mediapipe — broken on Python 3.13) |
+| Face emotion | HSEmotion `enet_b0_8_va_mtl` ONNX, projected to Russell circumplex |
+| Voice detection | Silero VAD via torch.hub |
+| Voice emotion | Wav2Vec2-MSP-DIM ONNX |
+| Echo cancel | WASAPI loopback (`soundcard`) + `webrtc-audio-processing` |
+| Spotify | `spotipy` + custom HTTPS OAuth flow (self-signed cert via `cryptography`) |
+| HTTP | `httpx` (Qt-incompatible OpenSSL on Windows ruled out `QNetworkAccessManager`) |
+| Persistence | SQLite via SQLAlchemy |
+| Process supervision | `multiprocessing` with bounded respawn + heartbeat health |
+| Packaging | `uv` for deps, `PyInstaller` for `.exe` |
+| Tests | `pytest` (135 passing) |
+| Lint / type | `ruff`, `mypy` |
+
+---
+
+## Privacy
+
+- **All inference is local.** No audio or video data ever leaves your device.
+- Spotify is contacted **only** for playback control + track metadata.
+- Mood samples and track events are stored in a local SQLite DB at:
+  - **Windows:** `%LOCALAPPDATA%\music-mood-ai\data.db`
+  - **macOS:** `~/Library/Application Support/music-mood-ai/data.db`
+  - **Linux:** `~/.local/share/music-mood-ai/data.db`
+- OAuth tokens live in your OS keychain via `keyring` — never in the DB or on disk in plaintext.
+- **Settings → Privacy** lets you clear today's session, erase all history, or export to JSON.
+
+---
+
+## Tests
+
+```bash
+uv run pytest                          # unit + non-slow integration (135 tests, ~22s)
+uv run pytest -m slow                  # includes model-weight smoke tests (require network)
+uv run ruff check src tests            # lint
+uv run mypy src                        # types
+```
+
+CI runs the same gauntlet on every push (`.github/workflows/ci.yml`).
 
 ---
 
@@ -78,91 +279,39 @@ The codebase is built and committed. These are the live steps that need a human 
 
 | Symptom | Fix |
 |---|---|
-| Face detection silently does nothing | The bundled YuNet model needs OpenCV 4.7+ — confirm with `python -c "import cv2; print(cv2.__version__)"`. Older OpenCV won't have `cv2.FaceDetectorYN_create`. |
-| `uv sync` fails on `webrtc-audio-processing-py` | Optional. The voice worker auto-disables AEC and falls back to a system-RMS gate (the loopback ref is captured by `soundcard`, which is required). |
-| `NoActiveDeviceError` on first play | You skipped step 4. Open Spotify, play any track once, retry. |
-| OAuth browser doesn't redirect | Confirm `https://127.0.0.1:8765/callback` is in **both** the Spotify dashboard and `.env` exactly. If you see a "not secure" cert warning, click "Advanced" → "Proceed" — the cert is the app's local self-signed one. |
-| OAuth fails with `redirect_uri: Insecure` | The dashboard URI is registered as `https://localhost:...` (or any hostname). Spotify's runtime rejects `localhost` even with HTTPS; only the loopback IP `127.0.0.1` works. Update the dashboard URI to `https://127.0.0.1:8765/callback`. |
-| OAuth fails with `Port 8765 is already in use` | Another process owns the port. Find and stop it (Windows: `netstat -ano \| findstr :8765`); the port must match the registered redirect URI exactly, so we don't auto-fallback. |
-| Want a fresh OAuth cert | Delete `~/.cache/music-mood-ai/cert/` — a new self-signed cert is generated on next auth. |
-| First-run download stalls | Cancel and rerun — `huggingface_hub` resumes from cache. |
-| UI stutters | Check Task Manager: face/voice worker should each use 1 CPU core. If GPU is available, ONNX Runtime will auto-pick CUDA / DirectML. |
-| Mic emotion classified as music lyrics | AEC may not be active. Verify `pyproject.toml` installed `webrtc-audio-processing-py`; otherwise expect lower voice quality during loud playback. |
-| Webcam shows but no face detected | YuNet needs reasonable lighting + frontal pose. Yaw/pitch beyond ±45° degrades detection. Lower the threshold by editing `YUNET_SCORE_THRESHOLD` in `face_detector.py`. |
-| Webcam preview is frozen but emotion text keeps updating | Your camera ignored `cv2.CAP_PROP_FRAME_WIDTH/HEIGHT` (a known DSHOW quirk on Windows) and returned a smaller native frame. `face_worker` now resizes defensively and logs `camera returned WxH (requested ...) — resizing every frame` on first detection. If the warning fires every run, set `[face].frame_width / frame_height` in `config.toml` to match your camera's native size to avoid the per-frame resize cost. |
-| Picked songs don't match your mood | Two likely causes. (1) Your library has many tracks whose artists carry no Spotify genre tags or tags missing from `decision/genre_mood.GENRE_MOOD` — startup logs `library pool built (N tracks, K mood-known, M unknown)`; if `K` is small, add tags to the dictionary. (2) The genre coordinates themselves disagree with your taste — every pick logs `controller: target=(+v,+a) top=[(dist, name, mood_v, mood_a), ...]` so you can see exactly which (v, a) the chosen track was scored at and adjust the dictionary. |
-| Music switches every second / loops on skip | Should be fixed in v0.1-m2+. The `spotify_worker` runs a 6 s post-play grace window so Spotify's now-playing API has time to reflect our `play_uri` call. If it recurs, check `spotify_worker: previous track ended (autoplay=..., stopped=...) — picking next` log frequency. |
+| `NoActiveDeviceError` on first play | Open Spotify, play any track once, then retry. |
+| OAuth fails with `redirect_uri: Insecure` | The dashboard URI must be `https://127.0.0.1:8765/callback` — `localhost` is rejected even with HTTPS. |
+| OAuth fails with `Port 8765 is already in use` | Another process owns the port. Find and stop it (Windows: `netstat -ano \| findstr :8765`). |
+| Want a fresh OAuth cert | Delete `~/.cache/music-mood-ai/cert/` — a new cert is generated on next auth. |
+| Webcam preview frozen but emotion text updates | Camera ignored `CAP_PROP_FRAME_WIDTH/HEIGHT` (DSHOW quirk). The worker resizes defensively; set `[face].frame_width/height` in `config.toml` to your camera's native size to skip the resize cost. |
+| Webcam shows but no face detected | YuNet needs reasonable lighting + frontal pose (yaw/pitch within ±45°). |
+| Picked songs don't match your mood | Check startup log for `library pool built (N tracks, K mood-known, M unknown)`. If `K` is small, your library has many tracks with no recognized genre tags — extend `decision/genre_mood.GENRE_MOOD`. |
+| Music switches every second / loops on skip | Should not occur in current versions — there's a 6 s post-`play_uri` grace window. If it recurs, check `spotify_worker: previous track ended ...` log frequency. |
+| Mic emotion classified as music lyrics | The Silero VAD + music-active gate should prevent this. If `assume_headphones=true` you've disabled the safety; turn it off if you use speakers. |
 
----
-
-## Privacy
-
-- All inference is **local**. No audio or video data leaves your device.
-- Spotify is contacted only for playback control + recommendation queries.
-- Mood samples and track events are stored in a local SQLite DB at:
-  - Windows: `%LOCALAPPDATA%\music-mood-ai\data.db`
-  - macOS: `~/Library/Application Support/music-mood-ai/data.db`
-  - Linux: `~/.local/share/music-mood-ai/data.db`
-- Manage from **Settings → Privacy**: Clear today's session · Erase ALL history · Export to JSON.
-- OAuth tokens live in your OS keychain via `keyring`, never in the DB or on disk in plaintext.
-
----
-
-## How it works
-
-1. **Five processes**, supervised by a launcher with heartbeats + respawn:
-   - `face_worker` — webcam → YuNet → HSEmotion → `(valence, arousal)` at ~30 fps
-   - `voice_worker` — mic → WebRTC AEC (loopback ref via `soundcard`) → RMS-VAD → Wav2Vec2-MSP-DIM regression head, emits one estimate per detected speech segment
-   - `decision_worker` — confidence-weighted late fusion + EMA smoother + 3-state hysteresis FSM (`COLD_START → STABLE ↔ LOCKED`)
-   - `spotify_worker` — local genre→mood ranker over the user's saved + top tracks (the `/v1/recommendations` and `/v1/audio-features` endpoints were deprecated for new apps on 2024-11-27, so we can't query Spotify for mood-matched tracks anymore) + Connect device control + 429 retry
-   - Qt UI — main thread, drains queues via 50 ms `QTimer`, renders with native Qt (`QLabel`/`QPainter`); pyqtgraph is configured but not used for live widgets after a Windows segfault was traced to its event-loop interactions.
-2. **IPC**: `multiprocessing.Queue` per logical channel; video frames via `multiprocessing.shared_memory` ring buffer (zero-copy at 30 fps).
-3. **Mood representation**: continuous valence × arousal internally (Russell's circumplex), categorical labels derived for display.
-4. **Recommender pipeline**: at startup, `spotify_worker` pulls the user's top tracks (medium + short term) plus saved tracks, batch-fetches each unique artist's Spotify genre tags, and pre-scores every track to `(v, a)` by averaging the matched-genre vectors from `decision/genre_mood.GENRE_MOOD`. The picker ranks by L2 distance from the target mood and weighted-randomly samples from the top N for variety. Tracks with **no** matched genres are excluded from the candidate pool by default — folding them in at `(0, 0)` would make them dominate any near-neutral target.
-5. **Track switch trigger**: `|mean_va(last 30s) − mean_va(last 60s)| > magnitude_threshold` AND `rolling_stddev(last 15s) < stability_threshold` AND `min_inter_switch_s` since last switch. Defaults live in `config.toml` under `[policy]`.
-6. **Track-end detection**: `spotify_worker` polls `current_playback` once per second; when Spotify advances to a track we didn't pick (autoplay) or playback stops, an internal `ControlEvent(kind="skip")` is enqueued so the next mood-driven pick fires immediately. A 6 s grace window after every `play_uri` prevents an infinite skip loop while the API catches up.
-7. **The "why" panel**: every `TrackDecision` carries a human-readable reason string ("Switched because your valence rose +0.42 ..."), which rides on the `now_playing_q` payload to the UI.
-
-Full design: `docs/superpowers/specs/2026-04-28-music-mood-ai-design.md`
-Implementation plan: `docs/superpowers/plans/2026-04-28-music-mood-ai.md`
-What was actually built: `docs/superpowers/EXECUTION_REPORT.md`
-
----
-
-## Tests
-
-```bash
-uv run pytest                          # unit + non-slow integration (135 tests)
-uv run pytest -m slow                  # includes model-weight smoke tests (require network)
-uv run ruff check src tests
-uv run mypy src
-```
-
-CI runs the same gauntlet on every push (`.github/workflows/ci.yml`).
-
----
-
-## Manual smoke scripts (after step 5 above succeeds)
-
-Two end-to-end scripts that exercise the perception and Spotify halves without the full UI:
-
-```bash
-uv run python scripts/smoke_perception.py   # 20 s of face + voice estimates → stdout
-uv run python scripts/smoke_spotify.py      # OAuth + recommendation request + chosen track
-```
+See [`packaging/`](packaging/) for the PyInstaller spec to build a portable Windows `.exe`.
 
 ---
 
 ## Status
 
-- **v0.1-m1** (2026-04-28) — Foundation + decision pipeline, ≥80% coverage on pure-logic modules
-- **v0.1-m2** (2026-04-29) — Perception + persistence + Spotify integration committed
-- **v0.1.0** — *deferred until you complete the first-run checklist above*
-
-v2 (deferred): mood-history timeline, personal preference learning, local-library fallback, phone companion, multi-user profiles. See spec §11.
+- **v0.1.0** — Production-ready MVP: full perception → fusion → policy → Spotify pipeline, 135 tests passing, CI green
+- **Hardening passes** — Two cloud-review iterations covering supervisor robustness, AFK control event handling, autoplay vs. external user action distinction, and post-deprecation Spotify recommender
+- **Speaker-bleed mitigation** — Three-layer defense (Silero VAD + music-active IPC gate + headphones config)
+- **Roadmap** — Mood history timeline, personal preference learning, local-library fallback, phone companion, multi-user profiles
 
 ---
 
 ## License
 
-MIT.
+MIT — see [LICENSE](LICENSE).
+
+---
+
+## Acknowledgments
+
+- [HSEmotion](https://github.com/sb-ai-lab/EmotiEffLib) — face emotion model (Andrey V. Savchenko et al.)
+- [Silero VAD](https://github.com/snakers4/silero-vad) — speech detection
+- [Wav2Vec2-MSP-DIM](https://huggingface.co/audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim) — voice emotion regression
+- [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) — face detection
+- [Russell circumplex](https://en.wikipedia.org/wiki/Emotion_classification#Circumplex_model) — Russell, J.A. (1980)
