@@ -13,6 +13,7 @@ from music_mood_ai.ipc.shared_frame import SharedFrameRing
 from music_mood_ai.perception.camera import open_camera
 from music_mood_ai.perception.face_detector import YuNetDetector, download_yunet_weights
 from music_mood_ai.perception.face_model import FaceModel, download_weights
+from music_mood_ai.perception.russell_grid import project as project_softmax_to_va
 from music_mood_ai.utils.logging import configure_logging, logger
 from music_mood_ai.utils.timing import monotonic_s
 
@@ -122,9 +123,21 @@ def run_face_worker(
                 if ww > 30 and hh > 30:
                     crop = rgb[y:y + hh, x:x + ww]
                     crop = cv2.resize(crop, (224, 224))
-                    sm, valence, arousal = model.infer(crop)
+                    sm, _v_unused, _a_unused = model.infer(crop)
                     label = max(sm, key=lambda k: sm[k])
                     conf = score * sm[label]
+                    # Derive (valence, arousal) from the 8-class softmax via
+                    # Russell-circumplex projection rather than the model's
+                    # regression head. The regression head has very low
+                    # dynamic range — it barely registers strong emotions —
+                    # while the softmax is what HSEmotion is actually good
+                    # at. The projection produces wide-swing VA values
+                    # proportional to classification confidence.
+                    # HSEmotion labels "anger"; russell_grid uses "angry".
+                    sm_for_projection = {
+                        ("angry" if k == "anger" else k): v for k, v in sm.items()
+                    }
+                    valence, arousal = project_softmax_to_va(sm_for_projection)
                     estimates_q.put(VAEstimate(
                         source="face", valence=valence, arousal=arousal,
                         confidence=conf, ts_capture=now, ts_emit=monotonic_s(),
