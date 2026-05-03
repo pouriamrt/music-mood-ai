@@ -30,6 +30,7 @@ def run_spotify_worker(
     now_playing_q: Queue[Any],
     heartbeat_q: Queue[Any],
     control_q: Queue[Any],
+    music_active: Any,
     db_path: str,
     session_id: int,
     stop_flag: Any,
@@ -122,11 +123,18 @@ def run_spotify_worker(
         if now - last_now_playing_poll > 1.0:
             try:
                 np_state = ctrl.now_playing()
+                if np_state is None and music_active is not None:
+                    # Nothing playing — voice_worker can stop gating.
+                    music_active.value = False
                 if np_state is not None:
                     if last_why is not None:
                         np_state = np_state.model_copy(update={"why": last_why})
                     with contextlib.suppress(queue.Full):
                         now_playing_q.put_nowait(np_state)
+                    # Tell voice_worker whether speakers are currently
+                    # carrying our playback so it can gate VAD emission.
+                    if music_active is not None:
+                        music_active.value = bool(np_state.is_playing)
 
                     # Track-end detection. Skip the whole block during the
                     # post-play grace window — Spotify's API takes ~1-2 s

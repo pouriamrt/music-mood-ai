@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from ctypes import c_bool
 from dataclasses import dataclass
-from multiprocessing import Queue
+from multiprocessing import Queue, Value
 from typing import Any, Final
 
 from .messages import SHUTDOWN_SENTINEL  # re-export
@@ -26,6 +27,13 @@ class IpcQueues:
     control: Queue[Any]
     heartbeat: Queue[Any]
     mic_meter: Queue[Any]
+    # Shared boolean: True iff spotify_worker has us actively playing music
+    # through the speakers. voice_worker reads this to gate VAD emission so
+    # our own playback doesn't bleed into mood detection. Atomic read/write
+    # via .value; no lock needed for a single bool. Type-checked as Any
+    # because multiprocessing.sharedctypes.Synchronized has no clean public
+    # type alias.
+    music_active: Any = None
 
     @classmethod
     def create(cls, maxsize: int = 256) -> IpcQueues:
@@ -37,6 +45,7 @@ class IpcQueues:
             control=Queue(maxsize=maxsize),
             heartbeat=Queue(maxsize=maxsize),
             mic_meter=Queue(maxsize=maxsize),
+            music_active=Value(c_bool, False),
         )
 
     def shutdown_all(self) -> None:

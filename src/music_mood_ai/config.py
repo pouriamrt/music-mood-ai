@@ -18,10 +18,18 @@ class FaceConfig(BaseSettings):
 class VoiceConfig(BaseSettings):
     sample_rate: int = 16000
     block_ms: int = 20
+    # Silero VAD probability threshold (0..1). 0.5 is the model's recommended
+    # default — at lower values speech detection becomes oversensitive to
+    # transient noise; at higher values quiet speech is missed.
     vad_threshold: float = 0.5
     buffer_min_s: float = 1.5
     buffer_max_s: float = 3.0
     aec_enabled: bool = True
+    # When True: skip the loopback-AEC pipeline AND ignore the music-active
+    # mic gate. Use this when the user is on headphones so the mic can't
+    # pick up our own playback — both safeties are then unnecessary
+    # overhead. Default False because speakers are the more common setup.
+    assume_headphones: bool = False
 
 
 class FusionConfig(BaseSettings):

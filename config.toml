@@ -16,6 +16,9 @@ vad_threshold = 0.5
 buffer_min_s = 1.5
 buffer_max_s = 3.0
 aec_enabled = true
+# Set true if you wear headphones — disables loopback-AEC and the music-
+# active mic gate, since neither is needed when there's no speaker bleed.
+assume_headphones = false
 
 [fusion]
 face_freshness_s = 1.0
