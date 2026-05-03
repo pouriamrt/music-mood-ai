@@ -14,7 +14,6 @@ a = Analysis(
         "music_mood_ai.perception.voice_worker",
         "music_mood_ai.decision.decision_worker",
         "music_mood_ai.spotify.spotify_worker",
-        "mediapipe",
         "soundcard",
     ],
     hookspath=[],

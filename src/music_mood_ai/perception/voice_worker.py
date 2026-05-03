@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+import warnings
 from multiprocessing import Queue
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,15 @@ from typing import Any
 import numpy as np
 import sounddevice as sd
 import torch
+
+# soundcard's Windows MediaFoundation backend logs a "data discontinuity in
+# recording" warning every time the loopback capture buffer underruns, which
+# happens dozens of times per second on busy systems. The audio data is still
+# usable (we only need an RMS reference for AEC) so we mute the noise.
+with contextlib.suppress(ImportError):
+    from soundcard.mediafoundation import SoundcardRuntimeWarning
+
+    warnings.filterwarnings("ignore", category=SoundcardRuntimeWarning)
 
 from music_mood_ai.config import Settings
 from music_mood_ai.ipc.messages import (

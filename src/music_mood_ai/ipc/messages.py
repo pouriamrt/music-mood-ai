@@ -12,7 +12,9 @@ DecisionReason = Literal[
     "cold_start", "sustained_shift", "track_finished",
     "user_skip", "user_lock_release",
 ]
-ControlKind = Literal["lock_toggle", "skip", "pause_detection", "resume_detection"]
+ControlKind = Literal[
+    "lock_toggle", "skip", "track_end", "pause_detection", "resume_detection",
+]
 
 
 class _Frozen(BaseModel):

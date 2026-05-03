@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import faulthandler
 import platform
 import sys
+import traceback
 from multiprocessing import Process
 from pathlib import Path
 
@@ -17,6 +19,10 @@ from music_mood_ai.spotify.auth import SpotifyCredentials, build_auth_manager
 from music_mood_ai.spotify.library import fetch_library
 from music_mood_ai.spotify.spotify_worker import run_spotify_worker
 
+# Surface segfaults/aborts in any of the bound C libs (cv2, PySide6, torch,
+# sounddevice) as a Python traceback instead of a silent exit.
+faulthandler.enable()
+
 FRAME_RING_NAME = "music_mood_ai_frames"
 
 
@@ -31,6 +37,12 @@ def _data_dir() -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from music_mood_ai.utils.process_cleanup import kill_orphan_workers
+
+    killed = kill_orphan_workers()
+    if killed:
+        print(f"main: killed {killed} orphan worker(s) from prior run", file=sys.stderr)
+
     settings = Settings.load()
 
     # Permission probes + first-run model download (UI splash) before workers spin up.
@@ -122,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
                 "decision_q": launcher.queues.decision,
                 "now_playing_q": launcher.queues.now_playing,
                 "heartbeat_q": launcher.queues.heartbeat,
+                "control_q": launcher.queues.control,
                 "db_path": str(db_path),
                 "session_id": session_id,
                 "stop_flag": launcher.stop_flag,
@@ -135,10 +148,18 @@ def main(argv: list[str] | None = None) -> int:
     from music_mood_ai.ui.theme import apply_dark_theme
 
     apply_dark_theme(qa)
-    win = MainWindow(launcher, settings, frame_ring_name=FRAME_RING_NAME)
-    win.attach_db(db, session_id)
-    win.show()
-    return qa.exec()
+    try:
+        win = MainWindow(launcher, settings, frame_ring_name=FRAME_RING_NAME)
+        win.attach_db(db, session_id)
+        win.show()
+        rc = qa.exec()
+    except BaseException:
+        traceback.print_exc()
+        launcher.shutdown()
+        raise
+    if rc != 0:
+        print(f"main: Qt event loop returned non-zero exit code {rc}", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

@@ -23,10 +23,10 @@ tau_voice_s = 4.0
 ema_window_s = 5.0
 
 [policy]
-cold_start_s = 15.0
-magnitude_threshold = 0.30
-stability_threshold = 0.15
-min_inter_switch_s = 60.0
+cold_start_s = 10.0
+magnitude_threshold = 0.20
+stability_threshold = 0.25
+min_inter_switch_s = 20.0
 
 [recommender]
 seed_artists_n = 2

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass, field
+from typing import Any
 
 from music_mood_ai.decision.hysteresis import ShiftDetector
 from music_mood_ai.ipc.messages import ControlEvent, DecisionReason, FusedMood
@@ -29,6 +30,7 @@ class Policy:
     last_switch_ts: float | None = field(default=None, init=False)
     skip_pending: bool = field(default=False, init=False)
     lock_release_pending: bool = field(default=False, init=False)
+    track_end_pending: bool = field(default=False, init=False)
     _detector: ShiftDetector = field(init=False)
 
     def __post_init__(self) -> None:
@@ -52,6 +54,19 @@ class Policy:
                 self.state = PolicyState.LOCKED
         elif ev.kind == "skip":
             self.skip_pending = True
+        elif ev.kind == "track_end":
+            # Distinct from "skip": fired by spotify_worker when the
+            # previous track ended naturally (autoplay rolling, or playback
+            # stop near duration). Routes to reason="track_finished" so the
+            # WhyPanel doesn't falsely tell the user "you skipped". If we
+            # were LOCKED, the lock is implicitly released by the track
+            # ending — let lock_release_pending handle the next pick.
+            if self.state == PolicyState.LOCKED:
+                self.state = PolicyState.STABLE
+                self.lock_release_pending = True
+            else:
+                self.track_end_pending = True
+            self.last_switch_ts = None  # bypass cooldown on natural end
         elif ev.kind == "pause_detection":
             self.detection_paused = True
         elif ev.kind == "resume_detection":
@@ -63,6 +78,20 @@ class Policy:
             self.lock_release_pending = True
         # Always allow next pick on track end regardless of cooldown
         self.last_switch_ts = None
+
+    def diagnostics(self, now: float) -> dict[str, Any]:
+        """Why isn't a switch firing right now? Returns a flat dict for logs."""
+        d: dict[str, Any] = {"state": self.state.value}
+        d.update(self._detector.diagnostics(now))
+        d["cooldown_remaining_s"] = (
+            max(
+                0.0,
+                self.min_inter_switch_s - (now - self.last_switch_ts),
+            )
+            if self.last_switch_ts is not None
+            else 0.0
+        )
+        return d
 
     def next_decision(self, now: float) -> DecisionReason | None:
         if self.detection_paused:
@@ -83,6 +112,10 @@ class Policy:
             self.lock_release_pending = False
             self.last_switch_ts = now
             return "user_lock_release"
+        if self.track_end_pending:
+            self.track_end_pending = False
+            self.last_switch_ts = now
+            return "track_finished"
         # Locked: no auto switches
         if self.state == PolicyState.LOCKED:
             return None

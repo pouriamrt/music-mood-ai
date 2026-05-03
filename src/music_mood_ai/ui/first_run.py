@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import cv2
 import sounddevice as sd
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QDialog, QLabel, QProgressBar, QVBoxLayout
+
+from music_mood_ai.perception.camera import probe_camera
 
 
 class WeightsDownloadThread(QThread):
@@ -19,11 +20,14 @@ class WeightsDownloadThread(QThread):
 
     def run(self) -> None:
         try:
+            from music_mood_ai.perception.face_detector import download_yunet_weights
             from music_mood_ai.perception.face_model import (
                 download_weights as download_face,
             )
 
-            self.progress.emit("Downloading face model (HSEmotion, ~12 MB)...")
+            self.progress.emit("Downloading face detector (YuNet, ~230 KB)...")
+            download_yunet_weights(self.cache_dir)
+            self.progress.emit("Downloading face model (HSEmotion, ~16 MB)...")
             download_face(self.cache_dir)
             self.progress.emit("Downloading voice model (Wav2Vec2-MSP-DIM, ~700 MB)...")
             from transformers import (
@@ -68,9 +72,7 @@ class FirstRunSplash(QDialog):
 
 def probe_permissions() -> tuple[bool, bool, str]:
     """Returns (camera_ok, mic_ok, error_message)."""
-    cap = cv2.VideoCapture(0)
-    cam_ok = cap.isOpened()
-    cap.release()
+    cam_ok = probe_camera(0)
     try:
         sd.query_devices()
         mic_ok = True
@@ -78,7 +80,11 @@ def probe_permissions() -> tuple[bool, bool, str]:
         mic_ok = False
     msg = ""
     if not cam_ok:
-        msg += "Webcam not accessible. Check OS permissions.\n"
+        msg += (
+            "Webcam not accessible. Close other apps using it (Chrome/Edge, "
+            "Teams, Zoom, OBS) and check Windows Settings → Privacy & security "
+            "→ Camera.\n"
+        )
     if not mic_ok:
         msg += "Microphone not accessible. Check OS permissions.\n"
     return cam_ok, mic_ok, msg

@@ -31,10 +31,13 @@ class FusionConfig(BaseSettings):
 
 
 class PolicyConfig(BaseSettings):
-    cold_start_s: float = 15.0
-    magnitude_threshold: float = 0.30
-    stability_threshold: float = 0.15
-    min_inter_switch_s: float = 60.0
+    # Defaults must match config.toml — when the TOML is missing (packaged
+    # build run from a different cwd, tests constructing Settings() directly,
+    # or partial [policy] override), Pydantic silently fills from here.
+    cold_start_s: float = 10.0
+    magnitude_threshold: float = 0.20
+    stability_threshold: float = 0.25
+    min_inter_switch_s: float = 20.0
 
 
 class RecommenderConfig(BaseSettings):
@@ -72,7 +75,7 @@ class Settings(BaseSettings):
 
     spotify_client_id: str = ""
     spotify_client_secret: str = ""
-    spotify_redirect_uri: str = "http://localhost:8765/callback"
+    spotify_redirect_uri: str = "https://127.0.0.1:8765/callback"
     log_level: str = "INFO"
 
     paths: PathsConfig = Field(default_factory=PathsConfig)

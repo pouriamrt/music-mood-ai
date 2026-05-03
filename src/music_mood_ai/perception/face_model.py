@@ -6,10 +6,21 @@ from typing import Final
 import numpy as np
 import onnxruntime as ort
 
-# HSEmotion-ONNX returns logits over 8 classes + 2 dimensional outputs (v, a)
-# in its multitask variant. See https://github.com/HSE-asavchenko/face-emotion-recognition
-HF_REPO: Final[str] = "HSEmotion/EmotiEffNet_face_emotion_8_VA_MTL"
-HF_FILENAME: Final[str] = "enet_b0_8_va_mtl.onnx"
+from music_mood_ai.utils.downloads import download_to_cache
+
+# HSEmotion's `enet_b0_8_va_mtl` weights are distributed via the author's
+# research repo, not HuggingFace. The canonical home is ``sb-ai-lab/EmotiEffLib``;
+# the older ``HSE-asavchenko/face-emotion-recognition`` URL redirects there.
+# The MTL ("multi-task learning") variant emits a single output tensor of
+# shape ``(batch, 10)``: the first 8 entries are emotion logits, the last 2
+# are ``(valence, arousal)``.
+# Source: https://github.com/sb-ai-lab/EmotiEffLib
+MODEL_URL: Final[str] = (
+    "https://github.com/sb-ai-lab/EmotiEffLib/raw/main/"
+    "models/affectnet_emotions/onnx/enet_b0_8_va_mtl.onnx"
+)
+MODEL_FILENAME: Final[str] = "enet_b0_8_va_mtl.onnx"
+N_EMOTION_CLASSES: Final[int] = 8
 
 LABELS_8: Final[tuple[str, ...]] = (
     "anger", "contempt", "disgust", "fear",
@@ -34,8 +45,9 @@ class FaceModel:
         x = (x - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
         x = x.transpose(2, 0, 1)[None, :, :, :].astype(np.float32)
         outputs = self._sess.run(None, {self._input_name: x})
-        logits = outputs[0][0]
-        va = outputs[1][0] if len(outputs) > 1 else np.array([0.0, 0.0])
+        scores = outputs[0][0]
+        logits = scores[:N_EMOTION_CLASSES]
+        va = scores[N_EMOTION_CLASSES : N_EMOTION_CLASSES + 2]
         sm = softmax(logits)
         sm_dict = {label: float(sm[i]) for i, label in enumerate(LABELS_8)}
         valence = float(np.clip(va[0], -1.0, 1.0))
@@ -50,6 +62,5 @@ def _providers() -> list[str]:
 
 
 def download_weights(cache_dir: str | Path) -> Path:
-    """Download HSEmotion weights via huggingface_hub.snapshot_download."""
-    from huggingface_hub import hf_hub_download
-    return Path(hf_hub_download(repo_id=HF_REPO, filename=HF_FILENAME, cache_dir=str(cache_dir)))
+    """Download HSEmotion `enet_b0_8_va_mtl` ONNX weights to ``cache_dir``."""
+    return download_to_cache(MODEL_URL, cache_dir, "HSEmotion", MODEL_FILENAME)

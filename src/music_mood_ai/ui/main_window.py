@@ -29,6 +29,7 @@ from music_mood_ai.ui.widgets.now_playing import NowPlayingWidget
 from music_mood_ai.ui.widgets.va_plane import VAPlane
 from music_mood_ai.ui.widgets.webcam_view import WebcamView
 from music_mood_ai.ui.widgets.why_panel import WhyPanel
+from music_mood_ai.utils.logging import logger
 
 if TYPE_CHECKING:
     from music_mood_ai.persistence.db import Database
@@ -103,11 +104,23 @@ class MainWindow(QMainWindow):
         self._sid = session_id
 
     def _tick(self) -> None:
-        self.webcam.refresh()
-        self._drain_queue(self._launcher.queues.fused_mood, self._on_fused)
-        self._drain_queue(self._launcher.queues.now_playing, self._on_now_playing)
-        self._drain_queue(self._launcher.queues.mic_meter, self._on_mic)
-        self._launcher.supervise_step()
+        # Each step is wrapped because an unhandled exception in a Qt slot
+        # can corrupt the event loop on some platforms — a single bad frame
+        # or a transient queue/process error must never kill the UI.
+        try:
+            self.webcam.refresh()
+        except Exception as e:
+            logger.warning(f"main_window: webcam refresh failed: {e!r}")
+        try:
+            self._drain_queue(self._launcher.queues.fused_mood, self._on_fused)
+            self._drain_queue(self._launcher.queues.now_playing, self._on_now_playing)
+            self._drain_queue(self._launcher.queues.mic_meter, self._on_mic)
+        except Exception as e:
+            logger.warning(f"main_window: queue drain failed: {e!r}")
+        try:
+            self._launcher.supervise_step()
+        except Exception as e:
+            logger.error(f"main_window: supervise_step failed: {e!r}")
 
     def _drain_queue(self, q: Any, handler: Callable[[Any], None]) -> None:
         for _ in range(64):
@@ -144,5 +157,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.webcam.close_ring()
+        self.now.shutdown()
         self._launcher.shutdown()
         super().closeEvent(event)

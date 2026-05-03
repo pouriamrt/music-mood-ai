@@ -59,6 +59,7 @@ def run_decision_worker(
     prior_fused: FusedMood | None = None
     last_heartbeat = 0.0
     last_mood_persist_ts = 0.0  # 1 Hz throttle for DB writes
+    last_diag_ts = 0.0  # 5 s throttle for live policy diagnostics
 
     while not stop_flag.is_set():
         try:
@@ -93,6 +94,7 @@ def run_decision_worker(
             face_freshness_s=settings.fusion.face_freshness_s,
             tau_voice_s=settings.fusion.tau_voice_s,
         )
+        smoothed: FusedMood | None = None
         if fused_raw is not None:
             sv = smoother_v.update(fused_raw.valence, ts=now)
             sa = smoother_a.update(fused_raw.arousal, ts=now)
@@ -114,20 +116,60 @@ def run_decision_worker(
                 except Exception as e:
                     logger.warning(f"decision_worker: mood persist failed: {e}")
             policy.observe(smoothed)
-            reason = policy.next_decision(now=now)
-            if reason is not None:
-                decision = build_decision(
-                    reason=reason,
-                    fused=smoothed,
-                    prior_fused=prior_fused,
-                    seed_artists=seed_artists,
-                    seed_tracks=seed_tracks,
-                )
-                decision_q.put(decision)
-                prior_fused = smoothed
+
+        # Live policy telemetry — surfaces *why* a switch isn't firing
+        # (insufficient samples, magnitude below threshold, mood too
+        # volatile, or still in cooldown). Throttled to once per 5 s.
+        # Lazy formatting so we skip the diagnostics() call entirely
+        # when the log sink is filtering INFO out.
+        if now - last_diag_ts >= 5.0:
+            logger.opt(lazy=True).info(
+                "decision_worker: {msg}",
+                msg=lambda now=now: (
+                    "state={state} samples={n_short:.0f}/{n_mid:.0f}/{n_long:.0f} "
+                    "(short/mid/long) mag={magnitude:.3f}/{magnitude_threshold:.2f} "
+                    "stddev={stddev:.3f}/{stability_threshold:.2f} "
+                    "cooldown={cooldown_remaining_s:.0f}s "
+                    "fires={fires:.0f}".format(**policy.diagnostics(now))
+                ),
+            )
+            last_diag_ts = now
+
+        # next_decision must run every tick, even when fusion has nothing
+        # to emit (no face + no recent voice). Otherwise queued ControlEvents
+        # (skip from track-end detection, lock-release, etc.) and the
+        # purely time-based cold_start branch latch on the Policy object
+        # and only fire when the user returns and re-triggers fusion.
+        reason = policy.next_decision(now=now)
+        if reason is not None:
+            # Fall back to prior_fused or a neutral snapshot when we have no
+            # current smoothed sample — happens when a control event fires
+            # during AFK (no face, no recent voice).
+            snapshot = smoothed or prior_fused or _neutral_fused(now, settings.fusion.ema_window_s)
+            decision = build_decision(
+                reason=reason,
+                fused=snapshot,
+                prior_fused=prior_fused,
+                seed_artists=seed_artists,
+                seed_tracks=seed_tracks,
+            )
+            decision_q.put(decision)
+            prior_fused = snapshot
 
         if now - last_heartbeat > settings.ipc.heartbeat_interval_s:
             heartbeat_q.put(Heartbeat(pid=0, name="decision_worker", ts=now))
             last_heartbeat = now
 
     logger.info("decision_worker: exiting")
+
+
+def _neutral_fused(now: float, ema_window_s: float) -> FusedMood:
+    """Zero-confidence neutral mood for control events that fire during AFK."""
+    return FusedMood(
+        valence=0.0,
+        arousal=0.0,
+        confidence=0.0,
+        contributors={"face": 0.0, "voice": 0.0},
+        smoothed_window_s=ema_window_s,
+        ts=now,
+    )

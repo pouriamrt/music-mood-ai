@@ -6,14 +6,18 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import mediapipe as mp
 
 from music_mood_ai.config import Settings
-from music_mood_ai.ipc.messages import SHUTDOWN_SENTINEL, Heartbeat, VAEstimate
+from music_mood_ai.ipc.messages import Heartbeat, VAEstimate
 from music_mood_ai.ipc.shared_frame import SharedFrameRing
+from music_mood_ai.perception.camera import open_camera
+from music_mood_ai.perception.face_detector import YuNetDetector, download_yunet_weights
 from music_mood_ai.perception.face_model import FaceModel, download_weights
 from music_mood_ai.utils.logging import configure_logging, logger
 from music_mood_ai.utils.timing import monotonic_s
+
+READ_FAIL_LOG_THRESHOLD: int = 30  # ~1 sec at 30 fps before we warn
+READ_FAIL_BAIL_THRESHOLD: int = 300  # ~10 sec before we give up
 
 
 def run_face_worker(
@@ -27,18 +31,29 @@ def run_face_worker(
     configure_logging(level=settings.log_level)
     logger.info("face_worker: starting")
 
-    weights = download_weights(Path(settings.paths.weights_cache).expanduser())
+    cache_dir = Path(settings.paths.weights_cache).expanduser()
+    weights = download_weights(cache_dir)
+    yunet_weights = download_yunet_weights(cache_dir)
     model = FaceModel(weights)
-    face_detector = mp.solutions.face_detection.FaceDetection(
-        model_selection=0, min_detection_confidence=0.5,
+    face_detector = YuNetDetector(
+        yunet_weights,
+        frame_size=(settings.face.frame_width, settings.face.frame_height),
     )
 
-    cap = cv2.VideoCapture(settings.face.camera_index)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings.face.frame_width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.face.frame_height)
-    if not cap.isOpened():
-        logger.error("face_worker: camera not available")
-        estimates_q.put(SHUTDOWN_SENTINEL)
+    cap = open_camera(
+        settings.face.camera_index,
+        settings.face.frame_width,
+        settings.face.frame_height,
+    )
+    if cap is None:
+        logger.error(
+            "face_worker: camera not available (tried DSHOW + MSMF). "
+            "Close any other app using the webcam (Chrome/Edge tabs, Teams, "
+            "Zoom, OBS) and wait ~30s for Windows to reap stuck handles."
+        )
+        # Just exit — the supervisor respawns dead workers. Posting
+        # SHUTDOWN_SENTINEL would also kill decision_worker (shared queue),
+        # which is collateral damage from a recoverable camera contention.
         return
 
     ring = SharedFrameRing(
@@ -46,35 +61,70 @@ def run_face_worker(
         height=settings.face.frame_height,
         width=settings.face.frame_width,
     )
+    expected_h = settings.face.frame_height
+    expected_w = settings.face.frame_width
 
     last_face_ts = monotonic_s()
     last_heartbeat = 0.0
+    consecutive_read_failures = 0
+    actual_size_logged = False
 
     try:
         while not stop_flag.is_set():
             ok, bgr = cap.read()
             if not ok:
+                consecutive_read_failures += 1
+                if consecutive_read_failures == READ_FAIL_LOG_THRESHOLD:
+                    logger.warning(
+                        f"face_worker: {READ_FAIL_LOG_THRESHOLD} consecutive "
+                        f"frame-grab failures — camera may have been disconnected "
+                        f"or claimed by another app."
+                    )
+                if consecutive_read_failures >= READ_FAIL_BAIL_THRESHOLD:
+                    logger.error(
+                        f"face_worker: {READ_FAIL_BAIL_THRESHOLD} consecutive "
+                        f"failures — bailing so the supervisor can respawn us."
+                    )
+                    return
                 time.sleep(0.05)
                 continue
+            consecutive_read_failures = 0
             now = monotonic_s()
+
+            # Webcams routinely ignore CAP_PROP_FRAME_WIDTH/HEIGHT on Windows
+            # DSHOW and return their native resolution. The shared ring is
+            # sized to settings.face.frame_*; if we don't normalize here,
+            # ring.write throws ValueError → worker dies → respawn loop and
+            # the UI sees a frozen frame from the last successful write.
+            if bgr.shape[:2] != (expected_h, expected_w):
+                if not actual_size_logged:
+                    logger.warning(
+                        f"face_worker: camera returned {bgr.shape[1]}x{bgr.shape[0]} "
+                        f"(requested {expected_w}x{expected_h}) — resizing every frame"
+                    )
+                    actual_size_logged = True
+                bgr = cv2.resize(bgr, (expected_w, expected_h))
+            elif not actual_size_logged:
+                logger.info(f"face_worker: camera native size {expected_w}x{expected_h}")
+                actual_size_logged = True
+
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             ring.write(rgb, ts=now)
 
-            results = face_detector.process(rgb)
-            if results.detections:
-                det = results.detections[0]
-                box = det.location_data.relative_bounding_box
+            detections = face_detector.detect(bgr)
+            if detections:
+                x, y, ww, hh, score = detections[0]
                 h, w = rgb.shape[:2]
-                x = max(0, int(box.xmin * w))
-                y = max(0, int(box.ymin * h))
-                ww = min(w - x, int(box.width * w))
-                hh = min(h - y, int(box.height * h))
+                x = max(0, x)
+                y = max(0, y)
+                ww = min(w - x, ww)
+                hh = min(h - y, hh)
                 if ww > 30 and hh > 30:
                     crop = rgb[y:y + hh, x:x + ww]
                     crop = cv2.resize(crop, (224, 224))
                     sm, valence, arousal = model.infer(crop)
                     label = max(sm, key=lambda k: sm[k])
-                    conf = float(det.score[0]) * sm[label]
+                    conf = score * sm[label]
                     estimates_q.put(VAEstimate(
                         source="face", valence=valence, arousal=arousal,
                         confidence=conf, ts_capture=now, ts_emit=monotonic_s(),
